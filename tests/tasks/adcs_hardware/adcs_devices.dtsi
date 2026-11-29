@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* ADCS devices on one emulated I2C bus, configured like argus.dtsi. The real board
+ * splits them over two buses with repeated addresses; one fake bus needs distinct ones.
+ */
+imu: bmx160@68 {
+	compatible = "bosch,bmx160";
+	reg = <0x68>;
+};
+
+#define ADCS_TEST_LIGHT(label, node, addr) \
+	label: node { \
+		compatible = "ti,opt4003"; \
+		reg = <addr>; \
+		conversion-time = <0>; \
+	};
+
+ADCS_TEST_LIGHT(light_xp, opt4003@44, 0x44)
+ADCS_TEST_LIGHT(light_xm, opt4003@45, 0x45)
+ADCS_TEST_LIGHT(light_yp, opt4003@46, 0x46)
+ADCS_TEST_LIGHT(light_ym, opt4003@47, 0x47)
+ADCS_TEST_LIGHT(light_zp_xp, opt4003@48, 0x48)
+ADCS_TEST_LIGHT(light_zp_ym, opt4003@49, 0x49)
+ADCS_TEST_LIGHT(light_zp_xm, opt4003@4a, 0x4a)
+ADCS_TEST_LIGHT(light_zp_yp, opt4003@4b, 0x4b)
+
+/* Never initialized: a sensor that failed to boot. */
+light_zm: opt4003@4c {
+	compatible = "ti,opt4003";
+	reg = <0x4c>;
+	conversion-time = <0>;
+	zephyr,deferred-init;
+};
+
+#define ADCS_TEST_COIL(label, node, addr) \
+	label: node { \
+		compatible = "ti,drv8235"; \
+		reg = <addr>; \
+		vm-supply = <&coil_power>; \
+		max-output-microvolt = <6000000>; \
+		coil-resistance-milliohm = <25000>; \
+	};
+
+ADCS_TEST_COIL(torque_xp, drv8235@30, 0x30)
+ADCS_TEST_COIL(torque_xm, drv8235@31, 0x31)
+ADCS_TEST_COIL(torque_yp, drv8235@32, 0x32)
+ADCS_TEST_COIL(torque_ym, drv8235@33, 0x33)
+ADCS_TEST_COIL(torque_zp, drv8235@34, 0x34)
+ADCS_TEST_COIL(torque_zm, drv8235@35, 0x35)

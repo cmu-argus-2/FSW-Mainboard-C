@@ -21,8 +21,10 @@ power state. EPS configures both heater outputs and their common enable
 inactive at startup.
 
 The local v4 board definition provides the `coil_power` regulator on GPIO 1
-and six DRV8235 nodes. EPS enables the rail and initializes the bridges at
-zero target in coast before reading them. The negative axes (XM, YM, ZM) are
+and six DRV8235 nodes. EPS and ADCS share them through
+`src/tasks/coil_hardware.c`, which turns the rail on at boot and initializes the
+bridges at zero target in coast. ADCS cuts the rail in low power, ACS_OFF and
+VF_TUMBLING, as in Python; while it is off, the coil reads are invalid. The negative axes (XM, YM, ZM) are
 on I²C0 and the positive axes (XP, YP, ZP) are on I²C1. Each bus uses
 addresses `0x30`, `0x31` and `0x33` for X, Y and Z respectively.
 

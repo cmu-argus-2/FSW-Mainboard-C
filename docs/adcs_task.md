@@ -23,14 +23,38 @@ The allocator can return a throttle outside [-1, 1], when a single coil is left
 on an axis and a failed axis is compensated along B. The task clamps each coil
 to [-1, 1] before `set_coil`, as Python `DRV8235.set_throttle` does.
 
-`adcs_hardware_io()` (`src/tasks/adcs_hardware.c`), which the app uses, reads the gyro,
-magnetometer and gyro range from the BMX160 driver (devicetree label `imu`). The
-magnetometer is converted from the driver's gauss to uT, as Python `IMU.mag()`
-returns. The gyro range write waits until the next sample is in the new range (see
-`include/argus/drivers/bmx160.h`). If the IMU isn't ready, its callbacks fail, like
-Python with `IMU_AVAILABLE` false. The light sensors, coils and satellite state still
-come from `adcs_console_only_io()`, which reports those devices as unavailable and
-fixes the state at DETUMBLING.
+`adcs_hardware_io()` (`src/tasks/adcs_hardware.c`), which the app uses, connects every
+ADCS device:
+
+| Callbacks | Device (devicetree label) | Python |
+| --- | --- | --- |
+| Gyro, magnetometer, gyro range | BMX160 (`imu`) | `IMU.gyro()`, `IMU.mag()`, `gyro_range` |
+| Light sensors | 9 OPT4003 (`light_xp` ... `light_zm`) | `LIGHT_SENSORS[face].lux()` |
+| Coils | 6 DRV8235 (`torque_xp` ... `torque_zm`) | `APPLY_MAGNETIC_CONTROL`, `set_throttle` |
+| Coil power | COIL_EN (`coil_power`) | `zero_all_coils(hw_disable)`, `enable_coils()` |
+
+- **IMU:** the magnetometer is converted from the driver's gauss to uT, as Python
+  `IMU.mag()` returns. The gyro range write waits until the next sample is in the
+  new range (see `include/argus/drivers/bmx160.h`).
+- **Coils:** COIL_EN and the drivers are shared with EPS through
+  `src/tasks/coil_hardware.c`. Zephyr counts regulator enables, so COIL_EN is
+  switched only there; otherwise a second enable would keep the rail on after ADCS
+  cut it. The first `adcs_hardware_io()` turns COIL_EN on and initializes the
+  drivers, as Python does at boot. A coil is available while COIL_EN is on and its
+  driver initialized. Power-on re-initializes the drivers, which restart from reset.
+  A driver that resets while COIL_EN stays on (it reports NPOR, and commands fail
+  with -EAGAIN) is re-initialized and the command retried once. If that fails, the
+  coil is unavailable until the next COIL_EN power-on.
+- **Failures:** a device that didn't boot fails every callback with `-ENODEV`, like
+  Python with `IMU_AVAILABLE`, `LIGHT_SENSOR_AVAILABLE` or
+  `TORQUE_DRIVERS_AVAILABLE` false. A failed light sensor logs the -1 placeholder.
+  Each device logs its first failure and each change of error.
+- **Light read time:** the OPT4003 driver waits up to 1.1 s for a conversion, as
+  Python does. A sensor that answers but never converts would delay the step by that
+  much.
+- **Satellite state:** still from `adcs_console_only_io()`, fixed at DETUMBLING,
+  until the state machine is ported. On the bench, ADCS therefore drives the coils
+  whenever the gyro reads TUMBLING or STABLE.
 
 ## Record
 
@@ -100,8 +124,9 @@ means the field holds a measurement. A clear bit marks a zero placeholder.
 
 `tests/tasks/adcs` checks the algorithms against vectors generated from the
 Python flight software, and the task against fake hardware and a fake clock.
-`tests/tasks/adcs_hardware` runs the IMU callbacks and one task step with the real
-BMX160 driver against the fake IMU from `tests/drivers/bmx160`.
+`tests/tasks/adcs_hardware` runs the hardware callbacks and task steps with the real
+BMX160, OPT4003 and DRV8235 drivers against the fakes from `tests/drivers`, with an
+emulated COIL_EN regulator.
 Regenerate the vectors with a Python environment that has numpy:
 
 ```sh

@@ -1,4 +1,6 @@
+#include "../supply.dtsi"
+
 /* native_sim already has an emulated I2C controller at i2c0 */
 &i2c0 {
-#include "../imu.dtsi"
+#include "../adcs_devices.dtsi"
 };

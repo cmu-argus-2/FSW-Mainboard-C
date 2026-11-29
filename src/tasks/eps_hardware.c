@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/regulator.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -13,6 +12,7 @@
 #include "argus/drivers/battery_heaters.h"
 #include "argus/drivers/drv8235.h"
 #include "argus/drivers/max17205.h"
+#include "argus/tasks/coil_hardware.h"
 
 LOG_MODULE_REGISTER(eps_hardware);
 
@@ -28,14 +28,8 @@ static const char *const monitor_names[EPS_MONITOR_COUNT] = {
 	[EPS_RADIO] = "ADM1176 radio",
 	[EPS_JETSON] = "ADM1176 Jetson",
 };
-static const struct device *const coils[EPS_COIL_COUNT] = {
-	[EPS_XP] = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(torque_xp)),
-	[EPS_XM] = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(torque_xm)),
-	[EPS_YP] = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(torque_yp)),
-	[EPS_YM] = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(torque_ym)),
-	[EPS_ZP] = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(torque_zp)),
-	[EPS_ZM] = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(torque_zm)),
-};
+BUILD_ASSERT(EPS_COIL_COUNT == COIL_HW_COUNT && EPS_XP == 0 && EPS_ZM == 5,
+	     "EPS coils must use the coil_hardware order");
 static const char *const coil_names[EPS_COIL_COUNT] = {
 	[EPS_XP] = "DRV8235 XP",
 	[EPS_XM] = "DRV8235 XM",
@@ -44,7 +38,6 @@ static const char *const coil_names[EPS_COIL_COUNT] = {
 	[EPS_ZP] = "DRV8235 ZP",
 	[EPS_ZM] = "DRV8235 ZM",
 };
-static const struct device *const coil_power = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(coil_power));
 static const struct device *const heaters = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(battery_heaters));
 static const struct device *const gauge = DEVICE_DT_GET_OR_NULL(DT_NODELABEL(fuel_gauge));
 static const struct device *const cpu_temp = DEVICE_DT_GET_OR_NULL(DT_ALIAS(die_temp0));
@@ -55,7 +48,6 @@ static const struct gpio_dt_spec radio_power = EPS_GPIO(lora_en_gpios);
 
 static struct {
 	bool initialized;
-	bool coils_ready[EPS_COIL_COUNT];
 	bool heater_state_known;
 	bool first;
 	bool second;
@@ -105,27 +97,11 @@ static void init_radio_monitor(void)
 	}
 }
 
+/* Python turns COIL_EN on at boot. coil_hardware.c logs any failure. */
 static void init_coils(void)
 {
-	if (!device_is_ready(coil_power)) {
+	if (coil_hw_power_on() == -ENODEV) {
 		LOG_INF("EPS coil supply is unavailable in this board configuration");
-		return;
-	}
-	int ret = regulator_is_enabled(coil_power) ? 0 : regulator_enable(coil_power);
-
-	if (ret != 0) {
-		LOG_WRN("Coil supply enable failed (%d)", ret);
-		return;
-	}
-	for (enum eps_axis axis = 0; axis < EPS_COIL_COUNT; ++axis) {
-		if (!device_is_ready(coils[axis])) {
-			continue;
-		}
-		ret = drv8235_init(coils[axis]);
-		hardware.coils_ready[axis] = ret == 0;
-		if (ret != 0) {
-			LOG_WRN("%s initialization failed (%d)", coil_names[axis], ret);
-		}
 	}
 }
 
@@ -194,14 +170,16 @@ static int read_coil(void *context, enum eps_axis axis, struct eps_vi *out)
 	if (axis < EPS_XP || axis >= EPS_COIL_COUNT) {
 		return -EINVAL;
 	}
-	if (coils[axis] == NULL) {
+	if (coil_hw_device(axis) == NULL) {
 		return -ENODEV;
 	}
 	/* Like the Python EPS, report the driver's readings in every bridge
-	 * mode. Validity denotes I/O success, including in coast.
+	 * mode. Validity denotes I/O success, including in coast. While ADCS has
+	 * COIL_EN off, the drivers are unpowered and the read is invalid.
 	 */
-	int ret = hardware.coils_ready[axis] ?
-			  drv8235_read_voltage_current(coils[axis], &voltage, &current) : -ENODEV;
+	int ret = coil_hw_ready(axis) ?
+			  drv8235_read_voltage_current(coil_hw_device(axis), &voltage, &current) :
+			  -ENODEV;
 
 	if (ret == 0) {
 		*out = (struct eps_vi) {
