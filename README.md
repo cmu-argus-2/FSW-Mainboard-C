@@ -81,6 +81,11 @@ west build -d build-prof -- -DEXTRA_CONF_FILE=scripts/memprofile.conf
 scripts/memprofile.py build --runtime log.txt
 ```
 
+The last command points at the normal `build` directory, not `build-prof`, so
+run a plain `west build` first. Flash and RAM come from that build. Only the
+stack peaks come from the log, because the thread analyzer adds code and a
+thread that would inflate the `build-prof` numbers.
+
 Threads made with `K_THREAD_DEFINE` are matched to the log automatically. For
 one made with `k_thread_create`, add its stack buffer and thread name to
 `THREAD_NAMES` at the top of the script.
