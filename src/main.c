@@ -26,8 +26,10 @@ int main(void)
 	printk("EPS 1 Hz; time is uptime seconds; full record every fifth run\n");
 	const struct adcs_io *adcs_io = adcs_hardware_io();
 
-	printk("ADCS: IMU %s; state fixed at DETUMBLING; no light sensors or coils\n",
-	       adcs_hardware_imu_ready() ? "connected" : "NOT READY (gyro and mag reads fail)");
+	printk("ADCS: IMU %s; %u/%d light sensors; %u/%d coils; state fixed at DETUMBLING\n",
+	       adcs_hardware_imu_ready() ? "connected" : "NOT READY (gyro and mag reads fail)",
+	       adcs_hardware_light_sensors_ready(), ADCS_LIGHT_COUNT, adcs_hardware_coils_ready(),
+	       ADCS_COIL_COUNT);
 	k_thread_create(&adcs_thread, adcs_stack, K_THREAD_STACK_SIZEOF(adcs_stack), adcs_entry,
 			(void *)adcs_io, NULL, NULL, ADCS_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&adcs_thread, "adcs");

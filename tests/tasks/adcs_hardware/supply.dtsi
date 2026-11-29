@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	adcs_test_gpio: gpio-test {
+		compatible = "zephyr,gpio-emul";
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <1>;
+	};
+
+	/* COIL_EN, off at boot as on the board */
+	coil_power: coil-supply {
+		compatible = "regulator-fixed";
+		regulator-name = "coil-test";
+		enable-gpios = <&adcs_test_gpio 0 GPIO_ACTIVE_HIGH>;
+	};
+};

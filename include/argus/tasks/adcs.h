@@ -132,17 +132,23 @@ void adcs_run(const struct adcs_io *io);
 
 /* Console-only bring-up: every hardware operation returns -ENODEV, no coil is
  * available and the satellite state is fixed at DETUMBLING so the read and
- * mode path runs. Replace with driver-backed callbacks for hardware.
+ * mode path runs. adcs_hardware_io() replaces everything but the state.
  */
 const struct adcs_io *adcs_console_only_io(void);
 
-/* adcs_console_only_io() with the gyro, magnetometer and gyro range on the BMX160
- * (devicetree label imu). Light sensors, coils and the satellite state are still
- * console-only. If the IMU isn't ready, its callbacks return -ENODEV.
+/* Driver-backed callbacks: the gyro, magnetometer and gyro range on the BMX160
+ * (devicetree label imu), the nine OPT4003 light sensors (light_xp ... light_zm) and
+ * the six DRV8235 coils with COIL_EN (coil_hardware.h). Turns COIL_EN on, as Python
+ * does at boot. The satellite state is still console-only. A device that isn't
+ * ready fails its callbacks with -ENODEV.
  */
 const struct adcs_io *adcs_hardware_io(void);
 
-/* True if the BMX160 behind adcs_hardware_io() is ready. */
+/* What adcs_hardware_io() found: the BMX160 is ready, and how many light sensors
+ * and coil drivers are.
+ */
 bool adcs_hardware_imu_ready(void);
+unsigned int adcs_hardware_light_sensors_ready(void);
+unsigned int adcs_hardware_coils_ready(void);
 
 #endif

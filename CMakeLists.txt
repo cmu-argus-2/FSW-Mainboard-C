@@ -22,6 +22,7 @@ target_sources(app PRIVATE
         src/tasks/adcs.c
         src/tasks/adcs_hardware.c
         src/tasks/adcs_runner.c
+        src/tasks/coil_hardware.c
         src/tasks/eps.c
         src/tasks/eps_hardware.c
 )

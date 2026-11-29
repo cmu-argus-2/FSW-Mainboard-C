@@ -7,6 +7,7 @@ project(eps_hardware_test)
 target_sources(app PRIVATE
     src/main.c
     ${ARGUS_ROOT}/src/tasks/eps_hardware.c
+    ${ARGUS_ROOT}/src/tasks/coil_hardware.c
     ${ARGUS_ROOT}/src/apps/eps/eps.c
     ${ARGUS_ROOT}/src/tasks/eps.c
     ${ARGUS_ROOT}/src/drivers/adm1176.c
