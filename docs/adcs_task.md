@@ -58,6 +58,9 @@ means the field holds a measurement. A clear bit marks a zero placeholder.
   actuation after a failed magnetometer read.
 - If turning COIL_EN back on fails, the step skips its control cycle and retries
   power-on on the next run.
+- If a coil's zero write failed in the last run, the step retries it before reading
+  the sensors, so a coil left on doesn't disturb the magnetometer. If it still fails,
+  the step skips its control cycle (any controller) and retries on the next run.
 - The gyro range is written only when it changes or the last write failed.
 - Controller mode and magnetometer bias are set at init or through
   `adcs_set_controller` and `adcs_set_mag_bias_ut`. Persisting them to storage

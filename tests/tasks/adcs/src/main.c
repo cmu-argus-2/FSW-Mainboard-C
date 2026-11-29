@@ -31,6 +31,9 @@ struct fake_hw {
 	unsigned int coil_writes;
 	unsigned int drive_writes;
 	float max_abs_throttle; /* over every command, accepted or not */
+	/* Mag reads so far at the first accepted zero after a test sets zero_armed */
+	bool zero_armed[ADCS_COIL_COUNT];
+	unsigned int mag_reads_at_zero[ADCS_COIL_COUNT];
 	float coil[ADCS_COIL_COUNT];
 	float first_drive[ADCS_COIL_COUNT];
 	bool driven;
@@ -100,6 +103,9 @@ static int set_coil(void *ctx, enum adcs_coil coil, float throttle)
 	h->coil[coil] = throttle;
 	if (throttle != 0.0f) {
 		++h->drive_writes;
+	} else if (h->zero_armed[coil]) {
+		h->zero_armed[coil] = false;
+		h->mag_reads_at_zero[coil] = h->mag_reads;
 	}
 	return 0;
 }
@@ -605,6 +611,46 @@ ZTEST(adcs_task, test_rejected_coil_command_is_not_reported_active)
 	zassert_equal(hw.last.coil_status[ADCS_COIL_YM], 0);
 	zassert_equal(hw.last.coil_status[ADCS_COIL_YP], 1);
 	zassert_true(state.coils_off);
+}
+
+ZTEST(adcs_task, test_failed_zero_is_retried_before_sensing)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	hw.coil_rc[ADCS_COIL_YM] = -EIO;
+	adcs_step(&state, &io, 1);
+	zassert_false(state.coils_off);
+
+	hw.coil_rc[ADCS_COIL_YM] = 0;
+	hw.zero_armed[ADCS_COIL_YM] = true;
+	unsigned int reads = hw.mag_reads;
+	unsigned int drives = hw.drive_writes;
+
+	adcs_step(&state, &io, 2);
+	zassert_false(hw.zero_armed[ADCS_COIL_YM], "YM zeroed in step 2");
+	zassert_equal(hw.mag_reads_at_zero[ADCS_COIL_YM], reads,
+		      "YM zeroed before the first mag read of step 2");
+	zassert_true(hw.drive_writes > drives, "retry succeeded: B-dot runs");
+	zassert_true(state.coils_off);
+}
+
+ZTEST(adcs_task, test_failed_zero_retry_skips_actuation)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	hw.coil_rc[ADCS_COIL_YM] = -EIO;
+	adcs_step(&state, &io, 1);
+
+	unsigned int drives = hw.drive_writes;
+	int64_t before_step = hw.now_ms;
+
+	adcs_step(&state, &io, 2); /* YM still rejects its zero */
+	zassert_equal(hw.publishes, 2, "sensing still runs");
+	zassert_equal(hw.drive_writes, drives, "no coil driven while one may be on");
+	zassert_equal(hw.now_ms, before_step, "no control cycle");
+	zassert_false(state.coils_off);
+
+	hw.coil_rc[ADCS_COIL_YM] = 0;
+	adcs_step(&state, &io, 3);
+	zassert_true(hw.drive_writes > drives, "actuation resumes once the zero succeeds");
 }
 
 ZTEST(adcs_task, test_skipped_actuation_clears_coil_status)

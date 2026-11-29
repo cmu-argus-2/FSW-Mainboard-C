@@ -283,6 +283,14 @@ void adcs_step(struct adcs_state *state, const struct adcs_io *io, uint32_t time
 		return;
 	}
 
+	/* A coil whose zero write failed last cycle may still be driven. Retry before
+	 * sensing, so its field doesn't reach the magnetometer, and skip actuation this
+	 * step if it still fails; the next step retries again.
+	 */
+	if (!state->coils_off) {
+		ensure_coils_off(state, io, false);
+	}
+	bool coils_ok = state->coils_off;
 	uint16_t valid_reads = 0;
 
 	state->mag_status = read_mag(state, io, state->mag);
@@ -303,6 +311,9 @@ void adcs_step(struct adcs_state *state, const struct adcs_io *io, uint32_t time
 
 	if (state->mode == ADCS_MODE_ACS_OFF || state->mode == ADCS_MODE_VF_TUMBLING) {
 		ensure_coils_off(state, io, true);
+		return;
+	}
+	if (!coils_ok) {
 		return;
 	}
 	if (state->coil_hw_disabled) {
