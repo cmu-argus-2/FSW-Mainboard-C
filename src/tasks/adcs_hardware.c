@@ -13,7 +13,6 @@
 #include <zephyr/sys/util.h>
 
 #include "argus/drivers/bmx160.h"
-#include "argus/drivers/drv8235.h"
 #include "argus/tasks/coil_hardware.h"
 
 LOG_MODULE_REGISTER(adcs_hardware);
@@ -160,8 +159,7 @@ static int set_coil(void *context, enum adcs_coil coil, float throttle)
 	if (coil < 0 || coil >= ADCS_COIL_COUNT) {
 		return -EINVAL;
 	}
-	const struct device *dev = coil_hw_device(coil);
-	int ret = dev != NULL ? drv8235_set_throttle(dev, throttle) : -ENODEV;
+	int ret = coil_hw_set_throttle(coil, throttle);
 
 	return report_result(coil_names[coil], "coil command", ret, &hardware.coil_errors[coil]);
 }

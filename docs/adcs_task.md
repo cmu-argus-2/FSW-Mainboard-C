@@ -42,6 +42,9 @@ ADCS device:
   cut it. The first `adcs_hardware_io()` turns COIL_EN on and initializes the
   drivers, as Python does at boot. A coil is available while COIL_EN is on and its
   driver initialized. Power-on re-initializes the drivers, which restart from reset.
+  A driver that resets while COIL_EN stays on (it reports NPOR, and commands fail
+  with -EAGAIN) is re-initialized and the command retried once. If that fails, the
+  coil is unavailable until the next COIL_EN power-on.
 - **Failures:** a device that didn't boot fails every callback with `-ENODEV`, like
   Python with `IMU_AVAILABLE`, `LIGHT_SENSOR_AVAILABLE` or
   `TORQUE_DRIVERS_AVAILABLE` false. A failed light sensor logs the -1 placeholder.

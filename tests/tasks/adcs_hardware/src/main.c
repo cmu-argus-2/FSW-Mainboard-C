@@ -346,3 +346,38 @@ ZTEST(adcs_hardware, test_step_commands_every_coil)
 	zassert_equal(state.mode, ADCS_MODE_TUMBLING);
 	zassert_true(regulator_is_enabled(coil_power));
 }
+
+/* A DRV8235 that resets with COIL_EN on (brownout) comes back at its reset values with
+ * NPOR set, and the driver refuses commands with -EAGAIN until re-initialized.
+ */
+ZTEST(adcs_hardware, test_coil_reset_with_power_on_is_reinitialized)
+{
+	const struct adcs_io *io = adcs_hardware_io();
+	const struct device *xp = coil_hw_device(ADCS_COIL_XP);
+	int16_t raw;
+
+	drv8235_emul_reset(coil_emuls[ADCS_COIL_XP]);
+	zassert_ok(io->set_coil(io->context, ADCS_COIL_XP, 0.5f), "re-initialized and retried");
+	zassert_ok(drv8235_get_throttle_raw(xp, &raw));
+	zassert_equal(raw, 17, "raw %d", raw);
+	zassert_true(io->coil_available(io->context, ADCS_COIL_XP));
+	zassert_ok(io->set_coil(io->context, ADCS_COIL_XP, 0.0f));
+}
+
+/* If re-initialization fails, the coil drops out until the next COIL_EN power-on. */
+ZTEST(adcs_hardware, test_failed_coil_reinitialization_marks_it_unavailable)
+{
+	const struct adcs_io *io = adcs_hardware_io();
+
+	drv8235_emul_reset(coil_emuls[ADCS_COIL_YP]);
+	drv8235_emul_fail_next_write(coil_emuls[ADCS_COIL_YP], 0x09 /* CONFIG0 */, -EIO);
+	zassert_not_equal(io->set_coil(io->context, ADCS_COIL_YP, 0.5f), 0);
+	zassert_false(io->coil_available(io->context, ADCS_COIL_YP));
+	zassert_true(io->coil_available(io->context, ADCS_COIL_YM), "other coils unaffected");
+
+	zassert_ok(io->set_coil_power(io->context, false));
+	zassert_ok(io->set_coil_power(io->context, true));
+	zassert_true(io->coil_available(io->context, ADCS_COIL_YP));
+	zassert_ok(io->set_coil(io->context, ADCS_COIL_YP, 0.5f));
+	zassert_ok(io->set_coil(io->context, ADCS_COIL_YP, 0.0f));
+}

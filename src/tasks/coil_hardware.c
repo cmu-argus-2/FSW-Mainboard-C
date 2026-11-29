@@ -84,6 +84,36 @@ bool coil_hw_ready(unsigned int coil)
 	return coil < COIL_HW_COUNT && ready[coil];
 }
 
+int coil_hw_set_throttle(unsigned int coil, float throttle)
+{
+	const struct device *dev = coil_hw_device(coil);
+
+	if (dev == NULL) {
+		return -ENODEV;
+	}
+	int ret = drv8235_set_throttle(dev, throttle);
+
+	if (ret != -EAGAIN) {
+		return ret;
+	}
+	k_mutex_lock(&lock, K_FOREVER);
+	/* With COIL_EN off, -EAGAIN just means unpowered; power-on initializes. */
+	if (device_is_ready(supply) && regulator_is_enabled(supply)) {
+		int init = drv8235_init(dev);
+
+		ready[coil] = init == 0;
+		if (init == 0) {
+			LOG_INF("DRV8235 %s reset; re-initialized", names[coil]);
+			ret = drv8235_set_throttle(dev, throttle);
+		} else {
+			LOG_WRN("DRV8235 %s reset; re-initialization failed (%d)", names[coil], init);
+			ret = init;
+		}
+	}
+	k_mutex_unlock(&lock);
+	return ret;
+}
+
 const struct device *coil_hw_device(unsigned int coil)
 {
 	return coil < COIL_HW_COUNT ? coils[coil] : NULL;

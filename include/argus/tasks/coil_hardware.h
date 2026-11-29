@@ -30,6 +30,12 @@ int coil_hw_power_off(void);
 /* COIL_EN is on and the coil's driver initialized since the last power-on. */
 bool coil_hw_ready(unsigned int coil);
 
+/* drv8235_set_throttle on the coil. If the chip reset while COIL_EN was on (the
+ * driver returns -EAGAIN after seeing NPOR), re-initialize it and retry once. A
+ * failed re-initialization leaves the coil not ready until the next power-on.
+ */
+int coil_hw_set_throttle(unsigned int coil, float throttle);
+
 /* The coil's DRV8235, or NULL for a coil not in the devicetree. */
 const struct device *coil_hw_device(unsigned int coil);
 
