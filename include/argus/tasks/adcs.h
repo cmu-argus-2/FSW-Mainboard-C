@@ -48,6 +48,10 @@ struct adcs_record {
 	uint8_t sun_status;
 	float sun[3];         /* unit vector */
 	uint16_t lux[ADCS_LIGHT_COUNT]; /* lux / 3, truncated and wrapped to 16 bits */
+	/* 1 if the coil's driver accepted a command in the cycle, even a 0 throttle
+	 * (the controllers' fallback). Python logs coil availability here, which is
+	 * also 1 for a coil commanded to 0.
+	 */
 	uint8_t coil_status[ADCS_COIL_COUNT];
 };
 
@@ -95,6 +99,9 @@ struct adcs_state {
 	float sun[3];
 	float lux[ADCS_LIGHT_COUNT];
 	bool coil_status[ADCS_COIL_COUNT];
+	/* Accepted a non-zero command and not zeroed since (or COIL_EN cut). */
+	bool coil_driven[ADCS_COIL_COUNT];
+	/* No coil is driven: every driven coil has been zeroed. */
 	bool coils_off;
 	bool coil_hw_disabled;
 	bool gyro_range_set;
@@ -134,5 +141,8 @@ const struct adcs_io *adcs_console_only_io(void);
  * console-only. If the IMU isn't ready, its callbacks return -ENODEV.
  */
 const struct adcs_io *adcs_hardware_io(void);
+
+/* True if the BMX160 behind adcs_hardware_io() is ready. */
+bool adcs_hardware_imu_ready(void);
 
 #endif

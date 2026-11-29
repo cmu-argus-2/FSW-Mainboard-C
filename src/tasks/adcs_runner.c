@@ -70,7 +70,8 @@ static void kernel_sleep_ms(void *context, int32_t ms)
 static void console_publish(void *context, const struct adcs_record *record,
 			    uint16_t valid_reads)
 {
-	char line[ADCS_RECORD_BUFFER_SIZE];
+	/* Static to keep 512 B off the ADCS stack. Only the ADCS thread publishes. */
+	static char line[ADCS_RECORD_BUFFER_SIZE];
 
 	ARG_UNUSED(context);
 	if (adcs_format_record(line, sizeof(line), record) >= 0) {

@@ -21,6 +21,8 @@ struct fake_hw {
 	float mag_rate_ut_per_s[3];
 	uint32_t mag_fail_mask; /* bit n: read n fails */
 	unsigned int mag_reads;
+	int32_t mag_read_ms; /* time each mag read takes */
+	int64_t mag_read_at[16];
 	float lux[ADCS_LIGHT_COUNT];
 	int lux_rc[ADCS_LIGHT_COUNT];
 	int range_rc;
@@ -28,18 +30,22 @@ struct fake_hw {
 	enum adcs_gyro_range range;
 	bool available[ADCS_COIL_COUNT];
 	int coil_rc[ADCS_COIL_COUNT];
+	int zero_rc[ADCS_COIL_COUNT]; /* zero writes only */
+	bool drop_on_sleep[ADCS_COIL_COUNT]; /* unavailable from the first sleep after a drive */
 	unsigned int coil_writes;
 	unsigned int drive_writes;
 	float max_abs_throttle; /* over every command, accepted or not */
 	/* Mag reads so far at the first accepted zero after a test sets zero_armed */
 	bool zero_armed[ADCS_COIL_COUNT];
 	unsigned int mag_reads_at_zero[ADCS_COIL_COUNT];
+	int64_t zeroed_at_ms[ADCS_COIL_COUNT];
 	float coil[ADCS_COIL_COUNT];
 	float first_drive[ADCS_COIL_COUNT];
 	bool driven;
 	int power_rc;
 	bool power;
 	unsigned int power_writes;
+	unsigned int mag_reads_at_power_off;
 	unsigned int publishes;
 	struct adcs_record last;
 	uint16_t last_valid;
@@ -64,9 +70,13 @@ static int mag(void *ctx, float out[3])
 	struct fake_hw *h = ctx;
 	unsigned int n = h->mag_reads++;
 
+	if (n < ARRAY_SIZE(h->mag_read_at)) {
+		h->mag_read_at[n] = h->now_ms;
+	}
 	for (int i = 0; i < 3; ++i) {
 		out[i] = h->mag_ut[i] + h->mag_rate_ut_per_s[i] * (float)h->now_ms / 1000.0f;
 	}
+	h->now_ms += h->mag_read_ms;
 	return n < 32 && (h->mag_fail_mask & BIT(n)) ? -EIO : 0;
 }
 static int range(void *ctx, enum adcs_gyro_range r)
@@ -94,7 +104,7 @@ static int set_coil(void *ctx, enum adcs_coil coil, float throttle)
 {
 	struct fake_hw *h = ctx;
 
-	zassert_true(h->available[coil], "commanded an unavailable coil");
+	zassert_true(h->available[coil] || throttle == 0.0f, "drove an unavailable coil");
 	++h->coil_writes;
 	h->max_abs_throttle = fmaxf(h->max_abs_throttle, fabsf(throttle));
 	if (!h->power) {
@@ -103,12 +113,16 @@ static int set_coil(void *ctx, enum adcs_coil coil, float throttle)
 	if (h->coil_rc[coil] != 0) {
 		return h->coil_rc[coil];
 	}
+	if (throttle == 0.0f && h->zero_rc[coil] != 0) {
+		return h->zero_rc[coil];
+	}
 	h->coil[coil] = throttle;
 	if (throttle != 0.0f) {
 		++h->drive_writes;
 	} else if (h->zero_armed[coil]) {
 		h->zero_armed[coil] = false;
 		h->mag_reads_at_zero[coil] = h->mag_reads;
+		h->zeroed_at_ms[coil] = h->now_ms;
 	}
 	return 0;
 }
@@ -118,6 +132,9 @@ static int coil_power(void *ctx, bool on)
 
 	++h->power_writes;
 	if (h->power_rc == 0) {
+		if (h->power && !on) {
+			h->mag_reads_at_power_off = h->mag_reads;
+		}
 		h->power = on;
 	}
 	return h->power_rc;
@@ -136,6 +153,11 @@ static void sleep_ms(void *ctx, int32_t ms)
 	if (!h->driven && h->drive_writes > 0) {
 		memcpy(h->first_drive, h->coil, sizeof(h->coil));
 		h->driven = true;
+	}
+	for (int i = 0; i < ADCS_COIL_COUNT; ++i) {
+		if (h->drop_on_sleep[i] && h->drive_writes > 0) {
+			h->available[i] = false;
+		}
 	}
 }
 static void publish(void *ctx, const struct adcs_record *record, uint16_t valid)
@@ -502,6 +524,17 @@ ZTEST(adcs_task, test_bdot_missing_sample_skips_actuation_but_keeps_timing)
 	zassert_equal(state.mag_status, ADCS_STATUS_MAG_FAIL);
 }
 
+ZTEST(adcs_task, test_bdot_samples_stay_80_ms_apart_with_slow_reads)
+{
+	hw.mag_read_ms = 7;
+	adcs_step(&state, &io, 1);
+	/* Read 0 is the snapshot; reads 1-6 are the B-dot samples. */
+	for (int k = 2; k <= ADCS_BDOT_SAMPLES; ++k) {
+		zassert_equal(hw.mag_read_at[k] - hw.mag_read_at[k - 1], ADCS_MAG_SAMPLE_DT_MS,
+			      "samples %d-%d", k - 1, k);
+	}
+}
+
 ZTEST(adcs_task, test_bcross_cycle_reads_gyro_at_20_hz)
 {
 	zassert_ok(adcs_set_controller(&state, ADCS_CTRL_BCROSS));
@@ -605,7 +638,7 @@ ZTEST(adcs_task, test_rejected_coil_command_is_not_reported_active)
 	hw.mag_rate_ut_per_s[0] = 5.0f;
 	hw.coil_rc[ADCS_COIL_YM] = -EIO;
 	adcs_step(&state, &io, 1);
-	zassert_false(state.coils_off, "failed zero write is retried");
+	zassert_true(state.coils_off, "YM never accepted a command, so it isn't driven");
 	hw.coil_rc[ADCS_COIL_YM] = 0;
 
 	/* The second record describes the first actuation. */
@@ -616,42 +649,100 @@ ZTEST(adcs_task, test_rejected_coil_command_is_not_reported_active)
 	zassert_true(state.coils_off);
 }
 
+ZTEST(adcs_task, test_coil_that_never_accepts_a_command_doesnt_block_actuation)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	hw.coil_rc[ADCS_COIL_XP] = -EIO; /* available, but every write fails */
+	for (uint32_t t = 1; t <= 3; ++t) {
+		unsigned int drives = hw.drive_writes;
+
+		adcs_step(&state, &io, t);
+		zassert_true(hw.drive_writes > drives, "step %u actuates", t);
+	}
+	zassert_equal(hw.power_writes, 0, "COIL_EN never cut");
+	zassert_equal(hw.last.coil_status[ADCS_COIL_XP], 0);
+	zassert_equal(hw.last.coil_status[ADCS_COIL_YP], 1);
+}
+
+ZTEST(adcs_task, test_coil_that_drops_out_after_a_drive_is_still_zeroed)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	hw.drop_on_sleep[ADCS_COIL_XP] = true;
+	adcs_step(&state, &io, 1); /* B-dot: XP drops out during the 500 ms on-time */
+	zassert_false(hw.available[ADCS_COIL_XP]);
+	zassert_true(hw.first_drive[ADCS_COIL_XP] != 0.0f);
+	assert_coils_zeroed();
+	zassert_true(state.coils_off);
+}
+
+ZTEST(adcs_task, test_bcross_zeroes_a_coil_that_drops_out_at_the_next_update)
+{
+	zassert_ok(adcs_set_controller(&state, ADCS_CTRL_BCROSS));
+	hw.drop_on_sleep[ADCS_COIL_YM] = true;
+	hw.zero_armed[ADCS_COIL_YM] = true;
+	adcs_step(&state, &io, 1); /* YM drops out during the first 50 ms */
+	zassert_true(hw.first_drive[ADCS_COIL_YM] != 0.0f);
+	zassert_false(hw.zero_armed[ADCS_COIL_YM]);
+	zassert_equal(hw.zeroed_at_ms[ADCS_COIL_YM], ADCS_GYRO_INTERVAL_MS,
+		      "zeroed at the next update, not the end of the cycle");
+	assert_coils_zeroed();
+}
+
 ZTEST(adcs_task, test_failed_zero_is_retried_before_sensing)
 {
 	hw.mag_rate_ut_per_s[0] = 5.0f;
-	hw.coil_rc[ADCS_COIL_YM] = -EIO;
+	hw.zero_rc[ADCS_COIL_XP] = -EIO;
 	adcs_step(&state, &io, 1);
 	zassert_false(state.coils_off);
 
-	hw.coil_rc[ADCS_COIL_YM] = 0;
-	hw.zero_armed[ADCS_COIL_YM] = true;
+	hw.zero_rc[ADCS_COIL_XP] = 0;
+	hw.zero_armed[ADCS_COIL_XP] = true;
 	unsigned int reads = hw.mag_reads;
 	unsigned int drives = hw.drive_writes;
 
 	adcs_step(&state, &io, 2);
-	zassert_false(hw.zero_armed[ADCS_COIL_YM], "YM zeroed in step 2");
-	zassert_equal(hw.mag_reads_at_zero[ADCS_COIL_YM], reads,
-		      "YM zeroed before the first mag read of step 2");
+	zassert_false(hw.zero_armed[ADCS_COIL_XP], "XP zeroed in step 2");
+	zassert_equal(hw.mag_reads_at_zero[ADCS_COIL_XP], reads,
+		      "XP zeroed before the first mag read of step 2");
 	zassert_true(hw.drive_writes > drives, "retry succeeded: B-dot runs");
 	zassert_true(state.coils_off);
 }
 
-ZTEST(adcs_task, test_failed_zero_retry_skips_actuation)
+ZTEST(adcs_task, test_failed_zero_retry_cuts_coil_power_before_sensing)
 {
 	hw.mag_rate_ut_per_s[0] = 5.0f;
-	hw.coil_rc[ADCS_COIL_YM] = -EIO;
+	hw.zero_rc[ADCS_COIL_XP] = -EIO; /* XP is driven, then won't zero */
+	adcs_step(&state, &io, 1);
+	zassert_false(state.coils_off);
+
+	unsigned int reads = hw.mag_reads;
+	unsigned int drives = hw.drive_writes;
+
+	adcs_step(&state, &io, 2); /* XP still rejects its zero */
+	zassert_equal(hw.power_writes, 2, "COIL_EN cut, then restored");
+	zassert_equal(hw.mag_reads_at_power_off, reads, "cut before the first mag read");
+	zassert_true(hw.power);
+	zassert_true(hw.drive_writes > drives, "control runs after power-on");
+}
+
+ZTEST(adcs_task, test_failed_zero_and_power_cut_skip_actuation)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	hw.zero_rc[ADCS_COIL_XP] = -EIO;
 	adcs_step(&state, &io, 1);
 
+	hw.power_rc = -EIO;
 	unsigned int drives = hw.drive_writes;
 	int64_t before_step = hw.now_ms;
 
-	adcs_step(&state, &io, 2); /* YM still rejects its zero */
+	adcs_step(&state, &io, 2);
 	zassert_equal(hw.publishes, 2, "sensing still runs");
 	zassert_equal(hw.drive_writes, drives, "no coil driven while one may be on");
 	zassert_equal(hw.now_ms, before_step, "no control cycle");
 	zassert_false(state.coils_off);
 
-	hw.coil_rc[ADCS_COIL_YM] = 0;
+	hw.zero_rc[ADCS_COIL_XP] = 0;
+	hw.power_rc = 0;
 	adcs_step(&state, &io, 3);
 	zassert_true(hw.drive_writes > drives, "actuation resumes once the zero succeeds");
 }
@@ -659,15 +750,15 @@ ZTEST(adcs_task, test_failed_zero_retry_skips_actuation)
 ZTEST(adcs_task, test_low_power_exit_restores_power_after_failed_zero)
 {
 	hw.mag_rate_ut_per_s[0] = 5.0f;
+	hw.zero_rc[ADCS_COIL_XP] = -EIO; /* XP's zeros fail throughout */
 	adcs_step(&state, &io, 1);
+	zassert_false(state.coils_off, "XP still driven");
 
-	hw.sat = ARGUS_STATE_LOW_POWER;
-	hw.coil_rc[ADCS_COIL_YM] = -EIO; /* the zero fails, the power cut doesn't */
+	hw.sat = ARGUS_STATE_LOW_POWER; /* the zero fails, the power cut doesn't */
 	adcs_step(&state, &io, 2);
 	zassert_false(hw.power);
 	zassert_true(state.coils_off, "rail off: no coil can be driven");
 
-	hw.coil_rc[ADCS_COIL_YM] = 0;
 	hw.sat = ARGUS_STATE_DETUMBLING;
 	unsigned int drives = hw.drive_writes;
 

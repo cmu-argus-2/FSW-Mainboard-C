@@ -101,16 +101,35 @@ static uint16_t lux_log(float lux)
 
 /* --- Coils (Python apps/adcs/acs.py) --- */
 
+/* A coil counts as driven from an accepted non-zero command until an accepted zero
+ * or a COIL_EN cut. A rejected command leaves that unchanged: a coil that was driven
+ * may still be, and one that never accepted a command never drove its coil.
+ */
+static bool zero_coil(struct adcs_state *state, const struct adcs_io *io, enum adcs_coil i)
+{
+	if (io->set_coil(io->context, i, 0.0f) == 0) {
+		state->coil_driven[i] = false;
+		return true;
+	}
+	return !state->coil_driven[i];
+}
+
 static void zero_all_coils(struct adcs_state *state, const struct adcs_io *io)
 {
 	bool all_zeroed = true;
 
 	for (enum adcs_coil i = 0; i < ADCS_COIL_COUNT; ++i) {
-		if (io->coil_available(io->context, i) && io->set_coil(io->context, i, 0.0f) != 0) {
+		/* Python zeroes the available coils. A driven coil is zeroed even if
+		 * its driver has since dropped out, since it may still be energized.
+		 */
+		if ((io->coil_available(io->context, i) || state->coil_driven[i]) &&
+		    !zero_coil(state, io, i)) {
 			all_zeroed = false;
 		}
 	}
-	/* A failed zero write is retried on the next ensure_coils_off. */
+	/* A driven coil whose zero failed is retried on the next ensure_coils_off.
+	 * A failed zero to a coil that was never driven doesn't block actuation.
+	 */
 	state->coils_off = all_zeroed;
 }
 
@@ -129,6 +148,7 @@ static void ensure_coils_off(struct adcs_state *state, const struct adcs_io *io,
 		 * this, a failed zero would be retried against unpowered drivers and
 		 * adcs_step would never reach the power-on.
 		 */
+		memset(state->coil_driven, 0, sizeof(state->coil_driven));
 		state->coils_off = true;
 	}
 }
@@ -151,10 +171,23 @@ static void drive_coils(struct adcs_state *state, const struct adcs_io *io, cons
 	}
 	adcs_allocate(u, state->mag, available, throttle);
 	for (enum adcs_coil i = 0; i < ADCS_COIL_COUNT; ++i) {
+		float t = clamp_throttle(throttle[i]);
+
+		if (!available[i]) {
+			/* Its allocation is 0, but it may still be on from before its
+			 * driver dropped out.
+			 */
+			if (state->coil_driven[i]) {
+				(void)zero_coil(state, io, i);
+			}
+			state->coil_status[i] = false;
+			continue;
+		}
 		/* Status reports a coil as active only if its command was accepted. */
-		state->coil_status[i] =
-			available[i] &&
-			io->set_coil(io->context, i, clamp_throttle(throttle[i])) == 0;
+		state->coil_status[i] = io->set_coil(io->context, i, t) == 0;
+		if (state->coil_status[i]) {
+			state->coil_driven[i] = t != 0.0f;
+		}
 	}
 	state->coils_off = false;
 }
@@ -189,13 +222,23 @@ static void bdot_cycle(struct adcs_state *state, const struct adcs_io *io)
 {
 	float buffer[ADCS_BDOT_SAMPLES][3];
 	int count = 0;
+	int64_t start = io->uptime_ms(io->context);
 
 	for (int k = 0; k < ADCS_BDOT_SAMPLES; ++k) {
 		if (read_mag(state, io, buffer[count]) == ADCS_STATUS_OK) {
 			++count;
 		}
 		if (k < ADCS_BDOT_SAMPLES - 1) {
-			io->sleep_ms(io->context, ADCS_MAG_SAMPLE_DT_MS);
+			/* Sleep to absolute deadlines, so the read time doesn't stretch
+			 * the 80 ms spacing adcs_bdot assumes. Python sleeps 80 ms after
+			 * each read.
+			 */
+			int64_t wait = start + (int64_t)(k + 1) * ADCS_MAG_SAMPLE_DT_MS -
+				       io->uptime_ms(io->context);
+
+			if (wait > 0) {
+				io->sleep_ms(io->context, (int32_t)wait);
+			}
 		}
 	}
 	if (count > 0) {
@@ -289,12 +332,16 @@ void adcs_step(struct adcs_state *state, const struct adcs_io *io, uint32_t time
 		return;
 	}
 
-	/* A coil whose zero write failed last cycle may still be driven. Retry before
-	 * sensing, so its field doesn't reach the magnetometer, and skip actuation this
-	 * step if it still fails; the next step retries again.
+	/* A driven coil whose zero write failed last cycle may still be on. Retry
+	 * before sensing, so its field doesn't reach the magnetometer. If it still
+	 * fails, cut COIL_EN, the only other way to stop it; power comes back below,
+	 * before actuation. If the cut fails too, skip actuation this step.
 	 */
 	if (!state->coils_off) {
 		ensure_coils_off(state, io, false);
+	}
+	if (!state->coils_off) {
+		ensure_coils_off(state, io, true);
 	}
 	bool coils_ok = state->coils_off;
 	uint16_t valid_reads = 0;
@@ -311,6 +358,9 @@ void adcs_step(struct adcs_state *state, const struct adcs_io *io, uint32_t time
 	} else if (sat == ARGUS_STATE_NOMINAL) {
 		update_gyro_range(state, io, ADCS_GYRO_RANGE_125DPS);
 	}
+	/* EXPERIMENT keeps the range it was entered with, as in Python. It is
+	 * entered only from NOMINAL, so that is normally 125 deg/s.
+	 */
 
 	state->mode = adcs_next_mode(state->mode, state->config.controller, state->gyro_status,
 				     state->gyro, state->sun_status, state->sun);

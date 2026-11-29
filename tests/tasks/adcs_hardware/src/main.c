@@ -138,6 +138,11 @@ static void capture(void *context, const struct adcs_record *record, uint16_t va
  * One task step on the IMU callbacks. The state is fixed at DETUMBLING, so the step
  * records IMU readings in SI units and then switches the gyro to 2000 deg/s.
  */
+ZTEST(adcs_hardware, test_imu_ready)
+{
+	zassert_true(adcs_hardware_imu_ready());
+}
+
 ZTEST(adcs_hardware, test_step_uses_imu)
 {
 	struct adcs_io io = *adcs_hardware_io();

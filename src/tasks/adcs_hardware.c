@@ -92,6 +92,11 @@ static int set_gyro_range(void *context, enum adcs_gyro_range range)
 	return report_io_result("gyro range write", ret, &hardware.range_error);
 }
 
+bool adcs_hardware_imu_ready(void)
+{
+	return device_is_ready(imu);
+}
+
 const struct adcs_io *adcs_hardware_io(void)
 {
 	static struct adcs_io io;

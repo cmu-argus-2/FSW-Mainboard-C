@@ -52,24 +52,49 @@ means the field holds a measurement. A clear bit marks a zero placeholder.
 
 - A failed coil command or COIL_EN write is not reported as successful. The
   coil status is set only for a coil whose command was accepted, and a failed
-  zero or power-off is retried on the next run.
+  zero or power-off is retried on the next run. A status of 1 means the command
+  was accepted, even a 0 throttle (the controllers' fallback). Python logs
+  coil availability, which is also 1 for a coil commanded to 0.
 - Coil status is cleared after each record and in low power, so a record never
   reports a command from before the last record, e.g. when B-dot skips
   actuation after a failed magnetometer read.
 - If turning COIL_EN back on fails, the step skips its control cycle and retries
   power-on on the next run.
-- If a coil's zero write failed in the last run, the step retries it before reading
-  the sensors, so a coil left on doesn't disturb the magnetometer. If it still fails,
-  the step skips its control cycle (any controller) and retries on the next run.
-  Once COIL_EN has been cut the coils count as off, whatever the zero writes
+- The task tracks which coils are driven: a coil is driven from an accepted
+  non-zero command until an accepted zero or a COIL_EN cut. Zeroing covers the
+  available coils, as in Python, and also any driven coil whose driver has since
+  dropped out, since it may still be energized. In B-cross and sun pointing such a
+  coil is zeroed at the next 50 ms update. A failed zero only counts if the coil
+  was driven, so a driver that never accepts a command doesn't hold up the others.
+- If a driven coil's zero failed in the last run, the step retries it before
+  reading the sensors, so a coil left on doesn't disturb the magnetometer. If it
+  still fails, the step cuts COIL_EN before sensing and restores it before the
+  control cycle, so the drivers restart from reset. If the cut fails too, the step
+  skips its control cycle and retries on the next run.
+- Once COIL_EN has been cut the coils count as off, whatever the zero writes
   returned, so leaving low power turns COIL_EN back on first, as Python
   `enable_coils()` does, instead of retrying writes to unpowered drivers.
+- B-dot sleeps to absolute deadlines, so its samples are 80 ms apart, as
+  `adcs_bdot` assumes. Python sleeps 80 ms after each read, so its spacing is
+  80 ms plus the read time and its B-dot is slightly overestimated.
 - The gyro range is written only when it changes or the last write failed.
 - Controller mode and magnetometer bias are set at init or through
   `adcs_set_controller` and `adcs_set_mag_bias_ut`. Persisting them to storage
   (Python `/sd/config/*.bin`) is left to the command integration.
 - A B-cross or sun-pointing cycle fills the whole 1 s period. The runner then
   starts the next run immediately instead of skipping a period.
+
+## Inherited from Python
+
+- NOMINAL sets the gyro to 125 deg/s, which saturates at about 2.18 rad/s per
+  axis. That is below the VF_TUMBLING thresholds (2.62 rad/s for B-dot, 3.05
+  otherwise), so a spin about one axis can't reach VF_TUMBLING in NOMINAL, and a
+  saturated sample passes the gyro check. Python leaves NOMINAL for DETUMBLING
+  (2000 deg/s) when the mode reaches TUMBLING at 0.54 rad/s, well inside the
+  range, unless the detumbling error flag is set. The C satellite state machine
+  isn't ported yet.
+- EXPERIMENT sets no gyro range, so it keeps the range it was entered with. It
+  is entered only from NOMINAL, so that is normally 125 deg/s.
 
 ## Tests
 
