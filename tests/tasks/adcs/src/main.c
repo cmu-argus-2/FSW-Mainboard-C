@@ -30,6 +30,7 @@ struct fake_hw {
 	int coil_rc[ADCS_COIL_COUNT];
 	unsigned int coil_writes;
 	unsigned int drive_writes;
+	float max_abs_throttle; /* over every command, accepted or not */
 	float coil[ADCS_COIL_COUNT];
 	float first_drive[ADCS_COIL_COUNT];
 	bool driven;
@@ -92,6 +93,7 @@ static int set_coil(void *ctx, enum adcs_coil coil, float throttle)
 
 	zassert_true(h->available[coil], "commanded an unavailable coil");
 	++h->coil_writes;
+	h->max_abs_throttle = fmaxf(h->max_abs_throttle, fabsf(throttle));
 	if (h->coil_rc[coil] != 0) {
 		return h->coil_rc[coil];
 	}
@@ -571,20 +573,94 @@ ZTEST(adcs_task, test_only_available_coils_are_commanded)
 	zassert_true(state.coil_status[ADCS_COIL_YP]);
 }
 
+/* B nearly perpendicular to the failed Z axis: the compensation along B lands on
+ * the single X coil and exceeds the [-1, 1] the set_coil callback accepts.
+ */
+ZTEST(adcs_task, test_single_coil_throttle_is_clamped)
+{
+	zassert_ok(adcs_set_controller(&state, ADCS_CTRL_BCROSS));
+	hw.mag_ut[0] = 40.0f;
+	hw.mag_ut[1] = 0.0f;
+	hw.mag_ut[2] = 2.0f;
+	hw.available[ADCS_COIL_ZP] = false;
+	hw.available[ADCS_COIL_ZM] = false;
+	hw.available[ADCS_COIL_XM] = false;
+	adcs_step(&state, &io, 1);
+	/* Unclamped, the allocator gives XP about -1.41. */
+	zassert_equal(hw.first_drive[ADCS_COIL_XP], -1.0f);
+	zassert_true(hw.max_abs_throttle <= 1.0f, "throttle %f", (double)hw.max_abs_throttle);
+}
+
 ZTEST(adcs_task, test_rejected_coil_command_is_not_reported_active)
 {
 	hw.mag_rate_ut_per_s[0] = 5.0f;
 	hw.coil_rc[ADCS_COIL_YM] = -EIO;
 	adcs_step(&state, &io, 1);
-	zassert_false(state.coil_status[ADCS_COIL_YM]);
-	zassert_true(state.coil_status[ADCS_COIL_YP]);
 	zassert_false(state.coils_off, "failed zero write is retried");
 	hw.coil_rc[ADCS_COIL_YM] = 0;
+
+	/* The second record describes the first actuation. */
+	adcs_step(&state, &io, 2);
+	zassert_equal(hw.publishes, 2);
+	zassert_equal(hw.last.coil_status[ADCS_COIL_YM], 0);
+	zassert_equal(hw.last.coil_status[ADCS_COIL_YP], 1);
+	zassert_true(state.coils_off);
+}
+
+ZTEST(adcs_task, test_skipped_actuation_clears_coil_status)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	adcs_step(&state, &io, 1); /* actuates; mag reads 0-6 */
+	hw.mag_fail_mask = BIT(9); /* one B-dot sample of step 2 fails */
+	unsigned int drives = hw.drive_writes;
+
+	adcs_step(&state, &io, 2);
+	zassert_equal(hw.drive_writes, drives, "no actuation on a missing sample");
+	for (int i = 0; i < ADCS_COIL_COUNT; ++i) {
+		zassert_equal(hw.last.coil_status[i], 1, "step 2 reports step 1");
+	}
+	adcs_step(&state, &io, 3);
+	for (int i = 0; i < ADCS_COIL_COUNT; ++i) {
+		zassert_equal(hw.last.coil_status[i], 0, "coil %d: stale status", i);
+	}
+}
+
+ZTEST(adcs_task, test_low_power_clears_coil_status)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	adcs_step(&state, &io, 1);
 	hw.sat = ARGUS_STATE_LOW_POWER;
 	adcs_step(&state, &io, 2);
-	zassert_true(state.coils_off);
+	hw.sat = ARGUS_STATE_DETUMBLING;
 	adcs_step(&state, &io, 3);
-	zassert_equal(hw.last.coil_status[ADCS_COIL_YM], 0);
+	zassert_equal(hw.publishes, 2);
+	for (int i = 0; i < ADCS_COIL_COUNT; ++i) {
+		zassert_equal(hw.last.coil_status[i], 0, "coil %d: stale status", i);
+	}
+}
+
+ZTEST(adcs_task, test_failed_power_on_skips_actuation_and_retries)
+{
+	hw.sat = ARGUS_STATE_LOW_POWER;
+	adcs_step(&state, &io, 1);
+	zassert_false(hw.power);
+
+	hw.sat = ARGUS_STATE_DETUMBLING;
+	hw.power_rc = -EIO;
+	unsigned int writes = hw.coil_writes;
+	int64_t before_step = hw.now_ms;
+
+	adcs_step(&state, &io, 2);
+	zassert_equal(hw.publishes, 1, "sensing still runs");
+	zassert_equal(hw.coil_writes, writes, "no coil writes while unpowered");
+	zassert_equal(hw.now_ms, before_step, "no control cycle");
+	zassert_true(state.coil_hw_disabled);
+
+	hw.power_rc = 0;
+	adcs_step(&state, &io, 3);
+	zassert_true(hw.power);
+	zassert_false(state.coil_hw_disabled);
+	zassert_true(hw.drive_writes > 0);
 }
 
 ZTEST(adcs_task, test_commands_validate_and_apply_next_step)

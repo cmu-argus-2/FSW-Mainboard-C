@@ -19,6 +19,10 @@ The control laws, sun vector, coil allocator and mode logic are pure functions
 in `src/apps/adcs`. The task and its runner are in `src/tasks`. Hardware
 integration supplies driver-backed callbacks through `adcs_io`.
 
+The allocator can return a throttle outside [-1, 1], when a single coil is left
+on an axis and a failed axis is compensated along B. The task clamps each coil
+to [-1, 1] before `set_coil`, as Python `DRV8235.set_throttle` does.
+
 `adcs_hardware_io()` (`src/tasks/adcs_hardware.c`), which the app uses, reads the gyro,
 magnetometer and gyro range from the BMX160 driver (devicetree label `imu`). The
 magnetometer is converted from the driver's gauss to uT, as Python `IMU.mag()`
@@ -49,6 +53,11 @@ means the field holds a measurement. A clear bit marks a zero placeholder.
 - A failed coil command or COIL_EN write is not reported as successful. The
   coil status is set only for a coil whose command was accepted, and a failed
   zero or power-off is retried on the next run.
+- Coil status is cleared after each record and in low power, so a record never
+  reports a command from before the last record, e.g. when B-dot skips
+  actuation after a failed magnetometer read.
+- If turning COIL_EN back on fails, the step skips its control cycle and retries
+  power-on on the next run.
 - The gyro range is written only when it changes or the last write failed.
 - Controller mode and magnetometer bias are set at init or through
   `adcs_set_controller` and `adcs_set_mag_bias_ut`. Persisting them to storage

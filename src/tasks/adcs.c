@@ -127,6 +127,14 @@ static void ensure_coils_off(struct adcs_state *state, const struct adcs_io *io,
 	}
 }
 
+/* Python DRV8235.set_throttle clamps each coil to [-1, 1]. The allocator can
+ * exceed it: a single coil left on an axis takes the whole compensated command.
+ */
+static float clamp_throttle(float throttle)
+{
+	return fminf(fmaxf(throttle, -1.0f), 1.0f);
+}
+
 static void drive_coils(struct adcs_state *state, const struct adcs_io *io, const float u[3])
 {
 	bool available[ADCS_COIL_COUNT];
@@ -139,7 +147,8 @@ static void drive_coils(struct adcs_state *state, const struct adcs_io *io, cons
 	for (enum adcs_coil i = 0; i < ADCS_COIL_COUNT; ++i) {
 		/* Status reports a coil as active only if its command was accepted. */
 		state->coil_status[i] =
-			available[i] && io->set_coil(io->context, i, throttle[i]) == 0;
+			available[i] &&
+			io->set_coil(io->context, i, clamp_throttle(throttle[i])) == 0;
 	}
 	state->coils_off = false;
 }
@@ -242,6 +251,8 @@ static void log_snapshot(struct adcs_state *state, const struct adcs_io *io, uin
 		r->coil_status[i] = state->coil_status[i];
 	}
 	io->publish(io->context, r, valid_reads);
+	/* Each record reports only the cycle since the previous record. */
+	memset(state->coil_status, 0, sizeof(state->coil_status));
 }
 
 static void update_gyro_range(struct adcs_state *state, const struct adcs_io *io,
@@ -265,6 +276,10 @@ void adcs_step(struct adcs_state *state, const struct adcs_io *io, uint32_t time
 	if (sat == ARGUS_STATE_LOW_POWER) {
 		/* Save power: no sensing, no control, coil drivers unpowered. */
 		ensure_coils_off(state, io, true);
+		/* Nothing was actuated this step, so the next record must not
+		 * report the commands from before low power.
+		 */
+		memset(state->coil_status, 0, sizeof(state->coil_status));
 		return;
 	}
 
@@ -290,7 +305,11 @@ void adcs_step(struct adcs_state *state, const struct adcs_io *io, uint32_t time
 		ensure_coils_off(state, io, true);
 		return;
 	}
-	if (state->coil_hw_disabled && io->set_coil_power(io->context, true) == 0) {
+	if (state->coil_hw_disabled) {
+		if (io->set_coil_power(io->context, true) != 0) {
+			/* Drivers still unpowered: skip actuation, retry next step. */
+			return;
+		}
 		state->coil_hw_disabled = false;
 	}
 	if (state->config.controller == ADCS_CTRL_BDOT) {
