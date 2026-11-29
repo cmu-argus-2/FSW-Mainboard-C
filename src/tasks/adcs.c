@@ -124,6 +124,12 @@ static void ensure_coils_off(struct adcs_state *state, const struct adcs_io *io,
 	}
 	if (cut_power && io->set_coil_power(io->context, false) == 0) {
 		state->coil_hw_disabled = true;
+		/* With COIL_EN off no coil can be driven, whatever the zero writes
+		 * returned, and the drivers restart from reset at power-on. Without
+		 * this, a failed zero would be retried against unpowered drivers and
+		 * adcs_step would never reach the power-on.
+		 */
+		state->coils_off = true;
 	}
 }
 

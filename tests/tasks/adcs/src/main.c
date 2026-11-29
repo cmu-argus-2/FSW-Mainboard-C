@@ -97,6 +97,9 @@ static int set_coil(void *ctx, enum adcs_coil coil, float throttle)
 	zassert_true(h->available[coil], "commanded an unavailable coil");
 	++h->coil_writes;
 	h->max_abs_throttle = fmaxf(h->max_abs_throttle, fabsf(throttle));
+	if (!h->power) {
+		return -EIO; /* unpowered drivers don't answer */
+	}
 	if (h->coil_rc[coil] != 0) {
 		return h->coil_rc[coil];
 	}
@@ -651,6 +654,26 @@ ZTEST(adcs_task, test_failed_zero_retry_skips_actuation)
 	hw.coil_rc[ADCS_COIL_YM] = 0;
 	adcs_step(&state, &io, 3);
 	zassert_true(hw.drive_writes > drives, "actuation resumes once the zero succeeds");
+}
+
+ZTEST(adcs_task, test_low_power_exit_restores_power_after_failed_zero)
+{
+	hw.mag_rate_ut_per_s[0] = 5.0f;
+	adcs_step(&state, &io, 1);
+
+	hw.sat = ARGUS_STATE_LOW_POWER;
+	hw.coil_rc[ADCS_COIL_YM] = -EIO; /* the zero fails, the power cut doesn't */
+	adcs_step(&state, &io, 2);
+	zassert_false(hw.power);
+	zassert_true(state.coils_off, "rail off: no coil can be driven");
+
+	hw.coil_rc[ADCS_COIL_YM] = 0;
+	hw.sat = ARGUS_STATE_DETUMBLING;
+	unsigned int drives = hw.drive_writes;
+
+	adcs_step(&state, &io, 3);
+	zassert_true(hw.power, "COIL_EN restored on exit from low power");
+	zassert_true(hw.drive_writes > drives, "control resumes");
 }
 
 ZTEST(adcs_task, test_skipped_actuation_clears_coil_status)

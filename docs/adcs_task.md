@@ -61,6 +61,9 @@ means the field holds a measurement. A clear bit marks a zero placeholder.
 - If a coil's zero write failed in the last run, the step retries it before reading
   the sensors, so a coil left on doesn't disturb the magnetometer. If it still fails,
   the step skips its control cycle (any controller) and retries on the next run.
+  Once COIL_EN has been cut the coils count as off, whatever the zero writes
+  returned, so leaving low power turns COIL_EN back on first, as Python
+  `enable_coils()` does, instead of retrying writes to unpowered drivers.
 - The gyro range is written only when it changes or the last write failed.
 - Controller mode and magnetometer bias are set at init or through
   `adcs_set_controller` and `adcs_set_mag_bias_ut`. Persisting them to storage
