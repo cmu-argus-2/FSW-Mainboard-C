@@ -185,7 +185,9 @@ def component(obj: str) -> str:
     """'zephyr/kernel/libkernel.a(sched.c.obj)' -> 'kernel'."""
     m = re.search(r"lib([^/()]+)\.a\(", obj)
     if not m:
-        return "linker generated" if obj.endswith((".obj", ".o")) else "other"
+        if obj.endswith((".obj", ".o")):        # e.g. .../isr_tables.c.obj
+            return re.sub(r"\.(obj|o)$", "", os.path.basename(obj))
+        return "other"
     for pattern, label in COMPONENT_GROUPS:
         if re.search(pattern, m.group(1)):
             return label
@@ -248,6 +250,9 @@ def components(map_text: str, sections: list[Section], flash: Region, ram: Regio
 # Thread analyzer output
 # --------------------------------------------------------------------------
 
+# Prefixes a capture tool may add before the analyzer's text, such as a tio -t
+# timestamp "[10:42:01.123] " or "10:42:01.123 ".
+LINE_PREFIX = re.compile(r"^\s*(?:\[[^\]]*\]\s*|\d[\d:.,T-]*\s+)*")
 ANALYZER_LINE = re.compile(
     r"^\s*(?P<name>\S.*?)\s*:\s*(?:STACK:\s*)?unused\s+\d+\s+usage\s+(?P<used>\d+)\s*/\s*(?P<size>\d+)")
 
@@ -256,7 +261,8 @@ def read_runtime(text: str) -> dict[str, tuple[int, int]]:
     """{thread name: (peak bytes used, stack size)}, the max over every dump."""
     peaks: dict[str, tuple[int, int]] = {}
     for line in text.splitlines():
-        m = ANALYZER_LINE.match(re.sub(r"\x1b\[[0-9;]*m", "", line))   # strip colors
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line)                     # strip colors
+        m = ANALYZER_LINE.match(LINE_PREFIX.sub("", line, count=1))
         if m:
             used, size = int(m.group("used")), int(m.group("size"))
             if used > peaks.get(m.group("name"), (-1, 0))[0]:
@@ -298,14 +304,21 @@ def main() -> int:
 
     runtime = None
     if args.runtime:
-        text = sys.stdin.read() if args.runtime == "-" else Path(args.runtime).read_text(errors="replace")
+        try:
+            text = sys.stdin.read() if args.runtime == "-" else Path(args.runtime).read_text(errors="replace")
+        except OSError as e:
+            sys.exit(f"memprofile: can't read {args.runtime}: {e.strerror}")
         runtime = read_runtime(text)
         if not runtime:
-            print(f"memprofile: warning: no thread analyzer output in {args.runtime}", file=sys.stderr)
+            sys.exit(f"memprofile: no thread analyzer output in {args.runtime} "
+                     "(was it built with scripts/memprofile.conf?)")
 
     cfg = read_kconfig(args.build)
     map_text = map_path.read_text(errors="replace")
-    regions = read_regions(map_text)
+    regions = read_regions(map_text) if "Memory Configuration" in map_text else {}
+    if "FLASH" not in regions or "RAM" not in regions:
+        sys.exit(f"memprofile: {map_path} needs FLASH and RAM regions; "
+                 f"found: {', '.join(regions) or 'none'}")
     flash, ram = regions["FLASH"], regions["RAM"]
     sections, symbols = read_elf(elf_path)
 
@@ -332,25 +345,33 @@ def main() -> int:
                     key=lambda s: -s.size)
     stack_reserved = sum(s.size for s in stacks)
     static_ram = ram_total - stack_reserved
+    # Stack bytes per RAM line, so each line drops only the stacks it holds.
+    stacks_in: dict[str, int] = defaultdict(int)
+    for sym in stacks:
+        sec = next(u for u in uninit if u.vma <= sym.addr < u.vma + u.size)
+        stacks_in[".noinit" if "noinit" in sec.name else ".bss (zeroed)"] += sym.size
 
     # ---- stack peaks: match each stack buffer to its analyzer line ----------
-    measured: dict[str, int | None] = {}
+    measured: dict[str, tuple[int, int] | None] = {}     # buffer -> (peak, analyzer's size)
     claimed: set[str] = set()
     for sym in stacks:
         pattern = next((name for buf, name in THREAD_NAMES.items() if re.fullmatch(buf, sym.name)),
                        re.escape(sym.name.removeprefix("_k_thread_stack_")))
         measured[sym.name] = None
-        for name, (used, _) in (runtime or {}).items():
+        for name, (used, size) in (runtime or {}).items():
             if name not in claimed and re.fullmatch(pattern, name):
                 claimed.add(name)
-                measured[sym.name] = max(used, measured[sym.name] or 0)
+                measured[sym.name] = max((used, size), measured[sym.name] or (0, 0))
     # The analyzer's own thread has no buffer in a flight build: not worth a row.
     unmatched = {n: v for n, v in (runtime or {}).items()
                  if n not in claimed and n != "thread_analyzer"}
     flight = [s for s in stacks if s.name not in PROFILING_ONLY]
+    if runtime and all(measured[s.name] is None for s in flight):
+        sys.exit("memprofile: no thread in the log matched a stack buffer. Threads seen: "
+                 + ", ".join(sorted(runtime)))
     # A thread missing from the log counts at its full buffer size.
     stack_peak = None if runtime is None else sum(
-        s.size if measured[s.name] is None else measured[s.name] for s in flight)
+        s.size if measured[s.name] is None else measured[s.name][0] for s in flight)
 
     # ---- report -------------------------------------------------------------
     print("Argus FSW memory profile")
@@ -378,8 +399,8 @@ def main() -> int:
     print()
     print("RAM")
     for label, n in ram_parts.items():
-        if label == ".noinit":
-            label, n = ".noinit, excluding stacks", n - stack_reserved
+        if stacks_in[label]:
+            label, n = f"{label}, excluding stacks", n - stacks_in[label]
         print(line(label, n))
     print(line("thread stacks (reserved)", stack_reserved))
     print(line("alignment padding", ram_total - sum(ram_parts.values())))
@@ -388,15 +409,17 @@ def main() -> int:
     print("Stacks (bytes)")
     print(f"  {'buffer':<34}{'size':>7}{'peak':>8}{'free':>8}")
     for sym in stacks:
-        peak = measured[sym.name]
+        # Free is measured against the size the analyzer reports, which can be
+        # smaller than the buffer (TLS and guard areas sit inside it).
+        peak, usable = measured[sym.name] or (None, sym.size)
         note = ""
-        if peak is not None and peak >= sym.size:
+        if peak is not None and peak >= usable:
             note = "  FULL: overflowed or about to"
-        elif peak is not None and sym.size - peak < sym.size // 10:
+        elif peak is not None and usable - peak < usable // 10:
             note = "  under 10% free"
         if sym.name in PROFILING_ONLY:
             note += "  (profiling build only, not in totals)"
-        peak_s, free_s = ("-", "-") if peak is None else (str(peak), str(sym.size - peak))
+        peak_s, free_s = ("-", "-") if peak is None else (str(peak), str(usable - peak))
         print(f"  {sym.name:<34}{sym.size:>7}{peak_s:>8}{free_s:>8}{note}")
     for name, (used, size) in sorted(unmatched.items()):
         print(f"  {name + ' (no buffer matched)':<34}{size:>7}{used:>8}{size - used:>8}")
@@ -404,7 +427,7 @@ def main() -> int:
         print("  Peaks need a thread analyzer log: see scripts/memprofile.conf.")
     elif any(measured[s.name] is None for s in flight):
         print("  '-': not in the log, counted at full size. The analyzer lists only live")
-        print("  threads, so main (which returns after starting the tasks) never shows up.")
+        print("  threads (main stays alive in the profiling build so it is listed).")
     print()
 
     print("By component (bytes; RAM excludes stacks)")
@@ -422,7 +445,8 @@ def main() -> int:
     if args.top:
         stack_names = {s.name for s in stacks}
         in_flash = [s for s in symbols if any(
-            sec.vma <= s.addr < sec.vma + sec.size and sec.vma in flash for sec in sections)]
+            sec.vma <= s.addr < sec.vma + sec.size and sec.vma in flash and not sec.nobits
+            for sec in sections)]
         in_ram = [s for s in symbols if s.addr in ram and s.name not in stack_names]
         for title, group in (("flash", in_flash), ("RAM (excl. stacks)", in_ram)):
             print(f"Largest symbols in {title}")
@@ -432,8 +456,12 @@ def main() -> int:
 
     print("Dynamic memory")
     names = {s.name for s in symbols}
-    linked = [n for n in ("malloc", "calloc", "realloc", "k_malloc", "k_heap_alloc") if n in names]
+    linked = [n for n in ("malloc", "calloc", "realloc", "aligned_alloc", "k_malloc", "k_calloc",
+                          "k_aligned_alloc", "k_heap_alloc", "k_heap_aligned_alloc",
+                          "sys_heap_alloc", "sys_heap_aligned_alloc") if n in names]
     print(f"  allocators linked: {', '.join(linked) if linked else 'none'}")
+    if any(n.startswith(("k_heap", "sys_heap")) for n in linked):
+        print("  k_heap/sys_heap pools are fixed buffers, counted at full size in static RAM")
     arena = cfg.get("CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE")
     if arena is not None:
         size = "all RAM left over, if malloc is linked" if arena == "-1" else f"{arena} B"
