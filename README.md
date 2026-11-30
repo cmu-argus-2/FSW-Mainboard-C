@@ -58,6 +58,38 @@ cd ~/argus/FSW-Mainboard-C
 west build -p -b argus@4/rp2350b/m33_0    # argus@4 is a specific mainboard version
 ```
 
+## Memory profile
+
+`scripts/memprofile.py` reports flash, static RAM, per-thread stack peaks and
+RAM peak (static + stack) for a build, with a breakdown by section, component
+and largest symbol:
+
+```bash
+west build
+scripts/memprofile.py        # defaults to ./build
+```
+
+Static RAM leaves out the thread stack buffers, which are reported per thread,
+so RAM peak doesn't count them twice.
+
+Stack peaks are measured on the board. Build with the thread analyzer, flash
+it, let the board run through its paths, and pass the console log:
+
+```bash
+west build -d build-prof -- -DEXTRA_CONF_FILE=scripts/memprofile.conf
+# flash build-prof/zephyr/zephyr.uf2, save the console output to log.txt
+scripts/memprofile.py build --runtime log.txt
+```
+
+The last command points at the normal `build` directory, not `build-prof`, so
+run a plain `west build` first. Flash and RAM come from that build. Only the
+stack peaks come from the log, because the thread analyzer adds code and a
+thread that would inflate the `build-prof` numbers.
+
+Threads made with `K_THREAD_DEFINE` are matched to the log automatically. For
+one made with `k_thread_create`, add its stack buffer and thread name to
+`THREAD_NAMES` at the top of the script.
+
 ## Flash
 
 Hold the boot button while plugging the board in, then drag `zephyr.uf2` onto the `RP2350` drive.
@@ -73,6 +105,7 @@ Hold the boot button while plugging the board in, then drag `zephyr.uf2` onto th
 | `cmake/` | Build helpers (git version header printed at boot) |
 | `src/`, `include/argus/` | Application code |
 | `tests/`, `test_vectors/` | Tests |
+| `scripts/memprofile.py` | Flash / RAM / stack profile of a build (see [Memory profile](#memory-profile)) |
 | `samples/adm1176_diag/` | ADM1176 telemetry diagnostic and board-test instructions |
 | `samples/drv8235_diag/` | Safe USB-shell diagnostic for all six magnetorquer drivers |
 | `samples/drv8235_mag_hyst/` | C port of `mag_hyst.py`: field sweep of all six coils, and a C/Python log comparison |

@@ -39,5 +39,9 @@ int main(void)
 			(void *)adcs_io, NULL, NULL, ADCS_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&adcs_thread, "adcs");
 	eps_start(eps_io);
+#ifdef CONFIG_THREAD_ANALYZER
+	/* Stay alive so the analyzer's periodic dump includes main's stack. */
+	k_sleep(K_FOREVER);
+#endif
 	return 0;
 }
