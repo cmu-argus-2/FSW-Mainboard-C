@@ -111,7 +111,6 @@ class Telemetry:
         self.mag = deque(maxlen=n)   # uT, NaN where invalid
         self.adcs = None
         self.adcs_mask = None
-        self._pending = None
         self.eps_warn = None
         self.eps_warn_mask = None
         self.eps = None
@@ -144,19 +143,28 @@ class Telemetry:
                 self._on_adcs(parse_adcs(line))
             elif head == "ADCS_VALIDITY":
                 t, mask = parse_validity(line)
-                if self._pending is not None and self._pending["time"] == t:
-                    self._commit(self._pending, mask)
-                    self._pending = None
+                if self.adcs is not None and self.adcs["time"] == t:
+                    self.adcs_mask = mask
+                    self.gyro[-1] = ([math.degrees(w) for w in self.adcs["gyro"]]
+                                     if mask & 1 else [math.nan] * 3)
+                    self.mag[-1] = ([b * 1e6 for b in self.adcs["mag"]]
+                                    if mask & 2 else [math.nan] * 3)
             elif head == "EPS_WARNING":
                 self.eps_warn = [int(x) for x in _values(line, EPS_WARNING_COUNT)]
+                self.eps_warn_mask = None
                 self.records += 1
             elif head == "EPS_WARNING_VALIDITY":
-                self.eps_warn_mask = parse_validity(line)[1]
+                t, mask = parse_validity(line)
+                if self.eps_warn is not None and self.eps_warn[0] == t:
+                    self.eps_warn_mask = mask
             elif head == "EPS":
                 self.eps = [int(x) for x in _values(line, EPS_FIELD_COUNT)]
+                self.eps_mask = None
                 self.records += 1
             elif head == "EPS_VALIDITY":
-                self.eps_mask = parse_validity(line)[1]
+                t, mask = parse_validity(line)
+                if self.eps is not None and self.eps[0] == t:
+                    self.eps_mask = mask
             else:
                 if line.startswith("Argus FSW mainboard"):
                     self.version = line
@@ -171,24 +179,17 @@ class Telemetry:
         self.dirty = True
 
     def _on_adcs(self, rec):
-        if self._pending is not None:
-            self._commit(self._pending, None)
-        self._pending = rec
-
-    def _commit(self, rec, mask):
         if self.adcs is not None and rec["time"] < self.adcs["time"]:
             self.t.clear()
             self.gyro.clear()
             self.mag.clear()
             self.event("Uptime went backwards: the board restarted")
-        gyro_ok = mask is None or mask & 1
-        mag_ok = mask is None or mask & 2
-        nan3 = [math.nan] * 3
+        # Leave a gap until this sample's validity line confirms each reading.
         self.t.append(rec["time"])
-        self.gyro.append([math.degrees(w) for w in rec["gyro"]] if gyro_ok else nan3)
-        self.mag.append([b * 1e6 for b in rec["mag"]] if mag_ok else nan3)
+        self.gyro.append([math.nan] * 3)
+        self.mag.append([math.nan] * 3)
         self.adcs = rec
-        self.adcs_mask = mask
+        self.adcs_mask = None
         self.records += 1
 
 
@@ -550,18 +551,22 @@ class Dashboard:
         top = 1.0
         for i, (bar, label) in enumerate(zip(self.light_bars, self.light_text)):
             ok = _bit(mask, 2 + i)
-            lux = rec["lux"][i] if ok is not False else 0
+            lux = rec["lux"][i] if ok else 0
             bar.set_height(lux)
-            bar.set_color("#fcc419" if ok is not False else BAD_RED)
-            label.set_text(f"{lux}" if ok is not False else "no\ndata")
+            bar.set_color("#fcc419" if ok else BAD_RED)
+            label.set_text(f"{lux}" if ok else "no\ndata")
             label.set_y(lux)
-            label.set_color(TEXT if ok is not False else BAD_RED)
+            label.set_color(TEXT if ok else BAD_RED)
             top = max(top, lux)
         self.light_ax.set_ylim(0, max(200, top * 1.25))
         status = rec["sun_status"]
         sun = rec["sun"]
-        sun_text = (f"sun [{sun[0]:+.2f} {sun[1]:+.2f} {sun[2]:+.2f}]" if status == 0
-                    else f"sun: {SUN_STATUS.get(status, status)}")
+        if mask is None:
+            sun_text = "sun: no data"
+        elif status == 0:
+            sun_text = f"sun [{sun[0]:+.2f} {sun[1]:+.2f} {sun[2]:+.2f}]"
+        else:
+            sun_text = f"sun: {SUN_STATUS.get(status, status)}"
         self.light_ax.set_title(f"Light sensors (OPT4003)   {sun_text}", loc="left", color=TEXT,
                                 fontsize=11, fontweight="bold", pad=8)
 
@@ -569,8 +574,8 @@ class Dashboard:
         for i, (patch, sub) in enumerate(self.coil_tiles):
             on = bool(rec["coils"][i])
             patch.set_facecolor(COIL_ON if on else UNKNOWN)
-            ok = _bit(tel.eps_warn_mask, 4 + i)
-            if eps is not None and ok is not False:
+            ok = _bit(tel.eps_mask, 4 + i)
+            if eps is not None and ok:
                 sub.set_text(f"{eps[EPS_XP_MV + 2 * i + 1]} mA")
             else:
                 sub.set_text("current n/a")
@@ -585,7 +590,7 @@ class Dashboard:
             ok = _bit(mask, i)
             mv, ma = eps[field], eps[field + 1]
             watts = mv * ma / 1e6 if ok else 0
-            alert = warn is not None and warn[1 + i]
+            alert = warn is not None and _bit(tel.eps_warn_mask, i) and warn[1 + i]
             bar = self.rail_bars[i]
             bar.set_width(max(watts, 0))
             bar.set_color(BAD_RED if alert else "#4dabf7")
@@ -624,8 +629,7 @@ class Dashboard:
             ok = _bit(tel.adcs_mask, i)
             patch.set_facecolor(UNKNOWN if ok is None else OK_GREEN if ok else BAD_RED)
         for i, patch in enumerate(self.health_eps):
-            mask = tel.eps_mask if i >= 10 else (tel.eps_warn_mask if tel.eps_warn_mask
-                                                 is not None else tel.eps_mask)
+            mask = tel.eps_warn_mask if i < 10 and tel.eps_warn is not None else tel.eps_mask
             ok = _bit(mask, i)
             patch.set_facecolor(UNKNOWN if ok is None else OK_GREEN if ok else BAD_RED)
 
