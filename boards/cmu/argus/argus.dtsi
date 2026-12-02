@@ -188,6 +188,19 @@ gpio0_lo: &gpio0 {
 
 &i2c0 {
 	clock-frequency = <I2C_BITRATE_FAST>;
+	/* Without this the DesignWare driver keeps the RP2350 reset value of one clk_sys cycle
+	 * (~7 ns). The Pico SDK and embassy-rp use 300 ns to clear the SCL falling edge. With the
+	 * short hold, the +Z sensor at 0x56 (behind the LTC4316) NACKed and 0x57 failed most CRC
+	 * checks; both read correctly with 300 ns.
+	 */
+	i2c-sda-hold-time-ns = <300>;
+	/* The driver's fast-mode counts (6/8 and 7/8 of clk_sys in MHz) give ~595 kHz with SCL low
+	 * for 0.88 us, below the 1.3 us fast-mode minimum. These offsets give the embassy-rp
+	 * timing at 150 MHz: SCL low 226 cycles (1.5 us), high ~171 cycles, ~377 kHz.
+	 */
+	lcnt-offset = <94>;
+	hcnt-offset = <38>;
+	fs-spike-len = <14>; /* ~93 ns, as embassy-rp (lcnt / 16) */
 	pinctrl-0 = <&i2c0_default>;
 	pinctrl-names = "default";
 	status = "okay";
@@ -243,6 +256,11 @@ gpio0_lo: &gpio0 {
 
 &i2c1 {
 	clock-frequency = <I2C_BITRATE_FAST>;
+	/* Timing as &i2c0 */
+	i2c-sda-hold-time-ns = <300>;
+	lcnt-offset = <94>;
+	hcnt-offset = <38>;
+	fs-spike-len = <14>;
 	pinctrl-0 = <&i2c1_default>;
 	pinctrl-names = "default";
 	status = "okay";
